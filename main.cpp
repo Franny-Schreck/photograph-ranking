@@ -1,15 +1,26 @@
 #include <utility>
 
-#include <cstdio>
 #include <cstdarg>
 
 #include <windows.h>
 #include <strsafe.h>
-#include <gdiplus.h>
 
-#pragma comment(lib, "Gdiplus.lib")
+#include <wincodec.h>
+#include <Shlwapi.h>
+
+#pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "Shlwapi.lib")
 
 using wchar = wchar_t;
+
+struct Bitmap
+{
+	HBITMAP handle;
+
+	int32_t width;
+
+	int32_t height;
+};
 
 struct DirectoryInfo
 {
@@ -28,7 +39,9 @@ struct DirectoryInfo
 
 struct MainWindowAttach
 {
-	Gdiplus::Image* active_image;
+	Bitmap active_bitmap;
+
+	IWICImagingFactory* wic_factory;
 
 	HBRUSH background_colour;
 
@@ -60,11 +73,6 @@ __declspec(noreturn) static void error(const wchar* format, ...)
 	MessageBoxW(nullptr, buf, L"An Error Occurred", MB_OK);
 
 	exit(1);
-}
-
-static void gdi_debug_fn(Gdiplus::DebugEventLevel level, char* message) noexcept
-{
-	error(L"A GDI+ %s occurred: %S", message, level == Gdiplus::DebugEventLevelWarning ? L"warning" : L"error");
 }
 
 
@@ -264,88 +272,170 @@ static void full_path_at_current_index(DirectoryInfo* info, wchar* buf, size_t b
 	buf[info->directory_path_length + filename_length] = '\0';
 }
 
-
-
-static Gdiplus::Image* open_image(const wchar* path) noexcept
+Bitmap bitmap_from_image_path(IWICImagingFactory* wic_factory, const wchar* path) noexcept
 {
-	Gdiplus::Image* const image = Gdiplus::Image::FromFile(path);
+	IWICBitmapDecoder* decoder;
+	const HRESULT decoder_result = wic_factory->CreateDecoderFromFilename(path, nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &decoder);
 
-	const Gdiplus::Status image_status = image->GetLastStatus();
+	if (decoder_result != S_OK)
+		error(L"IWICImagingFactory->CreateDecoderFromFilename failed (0x%X)", decoder_result);
 
-	if (image_status != Gdiplus::Status::Ok)
-		error(L"Could not create GDI+ image (0x%X)", image_status);
 
-	const UINT item_size = image->GetPropertyItemSize(PropertyTagOrientation);
+	IWICBitmapFrameDecode* frame = nullptr;
+	const HRESULT frame_result = decoder->GetFrame(0, &frame);
 
-	if (item_size == 0)
-		return image;
+	if (frame_result != S_OK)
+		error(L"IWICBitmapDecoder->GetFrame failed (0x%X)", frame_result);
 
-	char item_buf[128];
 
-	if (item_size > sizeof(item_buf))
-		error(L"Expected orientation metadata size to be no larger than %u bytes but got %u bytes", sizeof(item_buf), item_size);
+	decoder->Release();
 
-	Gdiplus::PropertyItem* const item = reinterpret_cast<Gdiplus::PropertyItem*>(&item_buf);
 
-	const Gdiplus::Status item_status = image->GetPropertyItem(PropertyTagOrientation, item_size, item);
+	IWICMetadataQueryReader* metadata = nullptr;
+	const HRESULT metadata_result = frame->GetMetadataQueryReader(&metadata);
 
-	if (item_status != Gdiplus::Status::Ok)
-		error(L"GetPropertyItem failed (0x%X)", item_status);
+	if (metadata_result != S_OK)
+		error(L"IWICBitmapFrameDecode->GetMetadataQueryReader failed (0x%X)", metadata_result);
 
-	const uint8_t orientation = *static_cast<const uint8_t*>(item->value);
 
-	Gdiplus::RotateFlipType transform;
+	PROPVARIANT orientation_var;
+	PropVariantInit(&orientation_var);
+
+	const HRESULT orientation_result = metadata->GetMetadataByName(L"System.Photo.Orientation", &orientation_var);
+
+	if (orientation_result != S_OK)
+		error(L"IWICMetadataQueryReader->GetMetadataByName(\"System.Photo.Orientation\") failed (0x%X)", orientation_result);
+
+	if (orientation_var.vt != VT_UI2)
+		error(L"Expected type of \"System.Photo.Orientation\" metadata to be VT_UI2");
+
+
+	const uint32_t orientation = orientation_var.uiVal;
+
+
+	const HRESULT clear_result = PropVariantClear(&orientation_var);
+
+	if (clear_result != S_OK)
+		error(L"PropVariantClear failed (0x%X)", clear_result);
+
+
+	IWICBitmapSource* converted = nullptr;
+	const HRESULT convert_result = WICConvertBitmapSource(GUID_WICPixelFormat32bppPBGRA, frame, &converted);
+
+	if (convert_result != S_OK)
+		error(L"WICConvertBitmapSource failed (0x%X)", convert_result);
+
+	frame->Release();
+
+
+	WICBitmapTransformOptions transform;
 
 	switch (orientation)
 	{
 	case 1:
-		transform = Gdiplus::RotateFlipType::RotateNoneFlipNone;
+		transform = WICBitmapTransformFlipVertical;
 		break;
 
 	case 2:
-		transform = Gdiplus::RotateFlipType::RotateNoneFlipX;
+		transform = WICBitmapTransformRotate180;
 		break;
 
 	case 3:
-		transform = Gdiplus::RotateFlipType::RotateNoneFlipXY;
+		transform = WICBitmapTransformFlipHorizontal;
 		break;
 
 	case 4:
-		transform = Gdiplus::RotateFlipType::RotateNoneFlipY;
+		transform = WICBitmapTransformRotate0;
 		break;
 
 	case 5:
-		transform = Gdiplus::RotateFlipType::Rotate90FlipX;
+		transform = WICBitmapTransformRotate270;
 		break;
 
 	case 6:
-		transform = Gdiplus::RotateFlipType::Rotate90FlipNone;
+		transform = static_cast<WICBitmapTransformOptions>(WICBitmapTransformRotate90 | WICBitmapTransformFlipHorizontal);
 		break;
 
 	case 7:
-		transform = Gdiplus::RotateFlipType::Rotate90FlipY;
+		transform = WICBitmapTransformRotate90;
 		break;
 
 	case 8:
-		transform = Gdiplus::RotateFlipType::Rotate90FlipXY;
+		transform = static_cast<WICBitmapTransformOptions>(WICBitmapTransformRotate90 | WICBitmapTransformFlipVertical);
 		break;
 
 	default:
 		error(L"Unexpected image orientation value %u (Expected 1 to 8)", orientation);
 	}
 
-	image->RotateFlip(transform);
+	IWICBitmapFlipRotator* transformed = nullptr;
+	const HRESULT transform_create_result = wic_factory->CreateBitmapFlipRotator(&transformed);
 
-	return image;
+
+	if (transform_create_result != S_OK)
+		error(L"IWICImagingFactory->CreateBitmapFlipRotator failed (0x%X)", transform_create_result);
+
+
+	const HRESULT transform_result = transformed->Initialize(converted, transform);
+
+	if (transform_result != S_OK)
+		error(L"IWICBitmapFlipRotator->Initialize failed (0x%X)", transform_result);
+
+
+
+
+	converted->Release();
+
+
+	UINT width;
+	UINT height;
+	const HRESULT size_result = transformed->GetSize(&width, &height);
+
+	if (size_result != S_OK)
+		error(L"IWICBitmapSource->GetSize failed (0x%X)", size_result);
+
+
+	BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+
+	const HDC hdc = GetDC(nullptr);
+
+	void* pixels = nullptr;
+
+	const HBITMAP bitmap = CreateDIBSection(hdc, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
+
+	ReleaseDC(nullptr, hdc);
+
+	if (bitmap == nullptr)
+		error(L"CreateDIBSection failed (0x%X)", GetLastError());
+
+	const UINT stride = width * 4;
+	const UINT pixels_size = width * height * 4;
+
+	const HRESULT copy_result = transformed->CopyPixels(nullptr, stride, pixels_size, static_cast<BYTE*>(pixels));
+
+	if (copy_result != S_OK)
+		error(L"IWICBitmapSource->CopyPixels failed (0x%X)", copy_result);
+
+
+	transformed->Release();
+
+
+	return Bitmap{ bitmap, static_cast<int32_t>(width), static_cast<int32_t>(height) };
 }
 
-static Gdiplus::Image* open_image_at_current_index(DirectoryInfo* info) noexcept
+Bitmap bitmap_from_current_index(IWICImagingFactory* wic_factory, DirectoryInfo* info) noexcept
 {
 	wchar full_path[8192];
 
 	full_path_at_current_index(info, full_path, sizeof(full_path) / sizeof(full_path[0]));
 
-	return open_image(full_path);
+	return bitmap_from_image_path(wic_factory, full_path);
 }
 
 
@@ -424,7 +514,7 @@ static LRESULT main_window_fn(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
 	case WM_KEYDOWN:
 	{
 		if (wparam == VK_LEFT || wparam == VK_RIGHT)
-		{	
+		{
 			const int32_t delta = wparam == VK_LEFT ? -1 : 1;
 
 			const int32_t new_index = static_cast<int32_t>(attach->directory_info.current_index) + delta;
@@ -435,13 +525,17 @@ static LRESULT main_window_fn(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
 
 			attach->directory_info.current_index = static_cast<uint32_t>(new_index);
 
-			if (attach->active_image != nullptr)
+			if (attach->active_bitmap.handle != nullptr)
 			{
-				attach->active_image->~Image();
-				attach->active_image = nullptr;
+				if (!DeleteObject(attach->active_bitmap.handle))
+					error(L"DeleteObject(HBITMAP) failed (0x%X)", GetLastError());
+
+				attach->active_bitmap.handle = nullptr;
+				attach->active_bitmap.width = 0;
+				attach->active_bitmap.height = 0;
 			}
 
-			attach->active_image = open_image_at_current_index(&attach->directory_info);
+			attach->active_bitmap = bitmap_from_current_index(attach->wic_factory, &attach->directory_info);
 
 			set_window_title_to_current_index(hwnd, &attach->directory_info);
 
@@ -498,50 +592,69 @@ static LRESULT main_window_fn(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
 	{
 		RECT window_rect;
 
-		if (!GetWindowRect(hwnd, &window_rect))
-			error(L"GetWindowRect failed (0x%X)", GetLastError());
+		if (!GetClientRect(hwnd, &window_rect))
+			error(L"GetClientRect failed (0x%X)", GetLastError());
 
 		const int32_t window_width = window_rect.right - window_rect.left;
 		const int32_t window_height = window_rect.bottom - window_rect.top;
 
+		const int32_t image_width = attach->active_bitmap.width;
+		const int32_t image_height = attach->active_bitmap.height;
+
+		int32_t dst_width;
+		int32_t dst_height;
+
+		if (window_width * image_height < window_height * image_width)
+		{
+			dst_width = window_width;
+			dst_height = (image_height * window_width) / image_width;
+		}
+		else
+		{
+			dst_width = (image_width * window_height) / image_height;
+			dst_height = window_height;
+		}
+
+		const int32_t dst_x = (window_width - dst_width) / 2;
+		const int32_t dst_y = (window_height - dst_height) / 2;
+
+
 		InvalidateRect(hwnd, nullptr, false);
+
 
 		PAINTSTRUCT ps;
 
-		HDC hdc = BeginPaint(hwnd, &ps);
-
-		RECT fill_rect{ 0, 0, window_width, window_height };
-
-		FillRect(hdc, &fill_rect, attach->background_colour);
+		const HDC hdc = BeginPaint(hwnd, &ps);
 
 		if (hdc == nullptr)
 			error(L"BeginPaint failed (0x%X)", GetLastError());
 
-		Gdiplus::Graphics graphics{ hdc };
-		
-		const Gdiplus::Status graphics_status = graphics.GetLastStatus();
-		if (graphics_status != Gdiplus::Status::Ok)
-			error(L"Failed to create GDI+ graphics object (0x%X)", graphics_status);
+		RECT fill_rect{ 0, 0, window_width, window_height };
 
-		const int32_t image_width = attach->active_image->GetWidth();
-		const int32_t image_height = attach->active_image->GetHeight();
+		if (!FillRect(hdc, &fill_rect, attach->background_colour))
+			error(L"FillRect failed");
 
-		const float used_width = static_cast<float>(image_width) / static_cast<float>(window_width);
-		const float used_height = static_cast<float>(image_height) / static_cast<float>(window_height);
+		POINT brush_origin;
 
-		const float scaling = used_width > used_height
-			? 1.0F / used_width
-			: 1.0F / used_height;
+		if (!GetBrushOrgEx(hdc, &brush_origin))
+			error(L"GetBrushOrgEx failed");
 
-		const int32_t dst_width = static_cast<int32_t>(image_width * scaling);
-		const int32_t dst_height = static_cast<int32_t>(image_height * scaling);
+		const HDC screen_hdc = GetDC(nullptr);
+		const HDC memory_hdc = CreateCompatibleDC(screen_hdc);
+		const HBITMAP prev_bitmap = static_cast<HBITMAP>(SelectObject(memory_hdc, attach->active_bitmap.handle));
 
-		const int32_t leftover_width = window_width - dst_width;
-		const int32_t leftover_height = window_height - dst_height;
+		const int prev_stretch_mode = SetStretchBltMode(hdc, STRETCH_HALFTONE);
 
-		Gdiplus::Rect dst_rect{ leftover_width / 2, leftover_height / 2, dst_width, dst_height };
+		if (!SetBrushOrgEx(hdc, brush_origin.x, brush_origin.y, nullptr))
+			error(L"SetBrushOrgEx failed");
 
-		graphics.DrawImage(attach->active_image, dst_rect, 0, 0, image_width, image_height, Gdiplus::Unit::UnitPixel, nullptr, nullptr, nullptr);
+		StretchBlt(hdc, dst_x, dst_y, dst_width, dst_height, memory_hdc, 0, 0, image_width, image_height, SRCCOPY);
+
+		SetStretchBltMode(hdc, prev_stretch_mode);
+
+		SelectObject(memory_hdc, prev_bitmap);
+		DeleteDC(memory_hdc);
+		ReleaseDC(nullptr, screen_hdc);
 
 		EndPaint(hwnd, &ps);
 
@@ -568,19 +681,6 @@ int WinMain(HINSTANCE, HINSTANCE, LPSTR, int)
 	if (argc != 2)
 		error(L"Usage: %s <image-file-name>", argv[0]);
 
-	ULONG_PTR gdi_token;
-
-	Gdiplus::GdiplusStartupInput gdi_startup_info;
-	gdi_startup_info.GdiplusVersion = 1;
-	gdi_startup_info.DebugEventCallback = &gdi_debug_fn;
-	gdi_startup_info.SuppressBackgroundThread = false;
-	gdi_startup_info.SuppressExternalCodecs = false;
-	
-	const Gdiplus::Status startup_status = Gdiplus::GdiplusStartup(&gdi_token, &gdi_startup_info, nullptr);
-	
-	if (startup_status != Gdiplus::Status::Ok)
-		error(L"GdiplusStartup failed (0x%X)", startup_status);
-
 	const HINSTANCE hinst = GetModuleHandleW(nullptr);
 
 	const HCURSOR default_cursor = LoadCursorW(nullptr, reinterpret_cast<const wchar*>(IDC_ARROW));
@@ -604,11 +704,30 @@ int WinMain(HINSTANCE, HINSTANCE, LPSTR, int)
 	if (cls_atom == 0)
 		error(L"RegisterClassExW failed (0x%X)", GetLastError());
 
-	MSG msg;
 
-	MainWindowAttach attach{ nullptr, CreateSolidBrush(RGB(0, 0, 0)), false, WINDOWPLACEMENT{}, DirectoryInfo{} };
+	const HRESULT com_init_result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
+	if (com_init_result != S_OK)
+		error(L"CoInitializeEx failed (0x%X)", com_init_result);
+
+
+	IWICImagingFactory* wic_factory = nullptr;
+	const HRESULT wic_factory_result = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic_factory));
+
+	if (wic_factory_result != S_OK)
+		error(L"CoCreateInstance(CLSID_WICImagingFactory) failed (0x%X)", wic_factory);
+
+
+	const HBRUSH background_brush = CreateSolidBrush(RGB(0, 0, 0));
+
+	if (background_brush == nullptr)
+		error(L"CreateSolidBrush failed");
+
+	MainWindowAttach attach{ Bitmap{}, wic_factory, background_brush, false, WINDOWPLACEMENT{}, DirectoryInfo{} };
 
 	init_directory_info(argv[1], &attach.directory_info);
+
+
 
 	const HWND hwnd = CreateWindowExW(
 		0,
@@ -626,12 +745,16 @@ int WinMain(HINSTANCE, HINSTANCE, LPSTR, int)
 	if (hwnd == nullptr)
 		error(L"CreateWindowExW failed (0x%X)", GetLastError());
 
+
 	if (attach.directory_info.filename_count != 0)
 	{
-		attach.active_image = open_image_at_current_index(&attach.directory_info);
+		attach.active_bitmap = bitmap_from_current_index(attach.wic_factory, &attach.directory_info);
 
 		set_window_title_to_current_index(hwnd, &attach.directory_info);
 	}
+
+
+	MSG msg;
 
 	while (true)
 	{
