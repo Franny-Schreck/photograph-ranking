@@ -191,10 +191,10 @@ static void init_directory_info(const wchar* path, DirectoryInfo* out) noexcept
 
 	while (true)
 	{
+		const size_t name_length = wcslen(curr.cFileName);
+
 		if ((curr.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE)) != 0)
 			goto NEXT;
-
-		const size_t name_length = wcslen(curr.cFileName);
 
 		if (!has_file_extension(curr.cFileName, name_length, L"png")
 		 && !has_file_extension(curr.cFileName, name_length, L"jpg")
